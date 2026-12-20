@@ -15,7 +15,7 @@ use futures::{future, join, stream, FutureExt, Sink, SinkExt, Stream, StreamExt,
 use tower::Service;
 use tracing::error;
 
-use crate::codec::{LanguageServerCodec, ParseError};
+use crate::codec::{LanguageServerCodec, ParseError, RecoveringCodec};
 use crate::jsonrpc::{Error, Id, Message, Request, Response};
 use crate::service::{ClientSocket, RequestStream, ResponseSink};
 
@@ -110,7 +110,10 @@ where
         let (mut responses_tx, responses_rx) = mpsc::channel(0);
         let (mut server_tasks_tx, server_tasks_rx) = mpsc::channel(MESSAGE_QUEUE_SIZE);
 
-        let mut framed_stdin = FramedRead::new(self.stdin, LanguageServerCodec::default());
+        let mut framed_stdin = FramedRead::new(
+            self.stdin,
+            RecoveringCodec(LanguageServerCodec::<Message>::default()),
+        );
         let framed_stdout = FramedWrite::new(self.stdout, LanguageServerCodec::default());
 
         let process_server_tasks = server_tasks_rx
@@ -127,6 +130,20 @@ where
 
         let read_input = async {
             while let Some(msg) = framed_stdin.next().await {
+                // A malformed message (`Ok(Err(_))`) is answered with an error and skipped;
+                // only an error the decoder cannot recover from (`Err(_)`) ends the stream.
+                let msg = match msg {
+                    Ok(Ok(msg)) => Ok(msg),
+                    Ok(Err(err)) => {
+                        error!("failed to decode message: {}", err);
+                        Err(parse_error_to_jsonrpc(err))
+                    }
+                    Err(err) => {
+                        error!("failed to decode message: {}", err);
+                        Err(to_jsonrpc_error(err))
+                    }
+                };
+
                 match msg {
                     Ok(Message::Request(req)) => {
                         if let Err(err) = future::poll_fn(|cx| service.poll_ready(cx)).await {
@@ -148,8 +165,7 @@ where
                         }
                     }
                     Err(err) => {
-                        error!("failed to decode message: {}", err);
-                        let res = Response::from_error(Id::Null, to_jsonrpc_error(err));
+                        let res = Response::from_error(Id::Null, err);
                         responses_tx.send(Message::Response(res)).await.unwrap();
                     }
                 }
@@ -172,12 +188,16 @@ fn display_sources(error: &dyn std::error::Error) -> String {
     }
 }
 
-#[cfg(feature = "runtime-tokio")]
-fn to_jsonrpc_error(err: ParseError) -> Error {
+fn parse_error_to_jsonrpc(err: ParseError) -> Error {
     match err {
         ParseError::Body(err) if err.is_data() => Error::invalid_request(),
         _ => Error::parse_error(),
     }
+}
+
+#[cfg(feature = "runtime-tokio")]
+fn to_jsonrpc_error(err: ParseError) -> Error {
+    parse_error_to_jsonrpc(err)
 }
 
 #[cfg(feature = "runtime-agnostic")]
@@ -284,6 +304,24 @@ mod tests {
         assert_eq!(stdin.position(), 48);
         let err = r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}"#;
         let output = format!("Content-Length: {}\r\n\r\n{}", err.len(), err).into_bytes();
+        assert_eq!(stdout, output);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn keeps_serving_after_invalid_utf8() {
+        let invalid: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":\"\xd0\"}";
+        let mut message = format!("Content-Length: {}\r\n\r\n", invalid.len()).into_bytes();
+        message.extend_from_slice(invalid);
+        message.extend(mock_request());
+        let (mut stdin, mut stdout) = (Cursor::new(message), Vec::new());
+
+        Server::new(&mut stdin, &mut stdout, MockLoopback(vec![]))
+            .serve(MockService)
+            .await;
+
+        let err = r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}"#;
+        let mut output = format!("Content-Length: {}\r\n\r\n{}", err.len(), err).into_bytes();
+        output.extend(mock_response());
         assert_eq!(stdout, output);
     }
 }

@@ -173,15 +173,17 @@ impl<T: DeserializeOwned> Decoder for LanguageServerCodec<T> {
             }
 
             let bytes = &src[..content_len];
-            let message = std::str::from_utf8(bytes)?;
-
-            let result = if message.is_empty() {
-                Ok(None)
-            } else {
-                trace!("<- {}", message);
-                match serde_json::from_str(message) {
-                    Ok(parsed) => Ok(Some(parsed)),
-                    Err(err) => Err(err.into()),
+            // Consume the body even when it is not valid UTF-8 or JSON, so that a bad
+            // message is skipped and the next one can still be decoded.
+            let result = match std::str::from_utf8(bytes) {
+                Err(err) => Err(err.into()),
+                Ok("") => Ok(None),
+                Ok(message) => {
+                    trace!("<- {}", message);
+                    match serde_json::from_str(message) {
+                        Ok(parsed) => Ok(Some(parsed)),
+                        Err(err) => Err(err.into()),
+                    }
                 }
             };
 
@@ -214,6 +216,29 @@ impl<T: DeserializeOwned> Decoder for LanguageServerCodec<T> {
                     Err(err)
                 }
             }
+        }
+    }
+}
+
+/// Decoder adapter that reports a malformed message as an item instead of an error.
+///
+/// `FramedRead` ends the stream after the first decoder error, so a single bad message
+/// (for example a body that is not valid UTF-8) would otherwise stop the server. An
+/// error is only turned into an item when the inner decoder consumed input; an error
+/// that consumed nothing would repeat forever and is still returned as an error.
+pub(crate) struct RecoveringCodec<C>(pub(crate) C);
+
+impl<T: DeserializeOwned> Decoder for RecoveringCodec<LanguageServerCodec<T>> {
+    type Item = Result<T, ParseError>;
+    type Error = ParseError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        let before = src.len();
+        match self.0.decode(src) {
+            Ok(item) => Ok(item.map(Ok)),
+            Err(ParseError::Encode(err)) => Err(ParseError::Encode(err)),
+            Err(err) if src.len() < before => Ok(Some(Err(err))),
+            Err(err) => Err(err),
         }
     }
 }
@@ -343,6 +368,22 @@ mod tests {
         let message = codec.decode(&mut buffer).unwrap();
         let decoded_: Value = serde_json::from_str(decoded).unwrap();
         assert_eq!(message, Some(decoded_));
+    }
+
+    #[test]
+    fn skips_message_with_invalid_utf8_body() {
+        let next = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let bad: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":\"\xd0\"}";
+        let mut buffer = BytesMut::new();
+        buffer.extend_from_slice(format!("Content-Length: {}\r\n\r\n", bad.len()).as_bytes());
+        buffer.extend_from_slice(bad);
+        buffer.extend_from_slice(encode_message(None, next).as_bytes());
+
+        let mut codec = RecoveringCodec(LanguageServerCodec::<Value>::default());
+        let first = codec.decode(&mut buffer).unwrap().unwrap();
+        assert!(matches!(first, Err(ParseError::Utf8(_))));
+        let second = codec.decode(&mut buffer).unwrap().unwrap().unwrap();
+        assert_eq!(second, serde_json::from_str::<Value>(next).unwrap());
     }
 
     #[test]
